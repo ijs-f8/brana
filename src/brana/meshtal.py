@@ -24,182 +24,17 @@ Warning:
 #	- Add non-cartesian geometries
 #	- Add function for plotting
 
-
 import numpy as np
 import h5py
 import re
 import os
 import datetime
+import brana.aux_functions as af
+from brana.aux_functions import OpenMCMeshtallyFile
 from . import __version__
 
 
-def _split_list(list, splitpoints):
-	"""
-	Used by MeshtallyFile.SplitMeshtallies().
-	"""
-	sublists = []
-	last_sp = 0
-	for sp in splitpoints:
-		sublists.append(list[last_sp:sp])
-		last_sp = sp
-	sublists.append(list[last_sp:])
-	return sublists
 
-def opt_merge_arrays(A:np.ndarray, B:np.ndarray,
-					 sigmaA:np.ndarray, sigmaB:np.ndarray):
-	"""
-	Optimal merging is a weighted average which consideres
-	uncertainties when asigning the weights.
-
-	Arrays `A`, `B`, `sigmaA` and `sigmaB` must have the
-	same shape.
-	
-	Returns tuple `(M, sigmaM)` where M is optimally merged
-	array and sigmaM are standard deviations.
-	"""
-
-	u = np.square(sigmaA) + np.square(sigmaB)
-	u_nonzero = np.not_equal(u, 0)
-
-	_div = np.zeros(shape=u.shape)
-	np.divide(
-		np.multiply(np.square(sigmaA), np.square(sigmaB)),
-		u,
-		where=u_nonzero,
-		out=_div)
-	opt_sigma = np.sqrt(_div)
-
-	opt_value = np.zeros(shape=u.shape)
-	np.divide(
-			np.multiply(A, np.square(sigmaB)) +
-			np.multiply(B, np.square(sigmaA)),
-		u,
-		where=u_nonzero,
-		out=opt_value)
-
-	# We need to determine where these arrays have values zero.
-	# If one of the two arrays has value zero for some voxel,
-	# we cannot optimaly merge them.
-	# We should instead take the non zero value of the two.
-	# If both arrays have a zero value at some voxel,
-	# we shoud just return (0,0) as the optimaly merged value.
-
-	# if element i is:
-	# A_i == 0 and B_i == 0 --> M_i = 0
-	# A_i != 0 and B_i == 0 --> M_i = A_i
-	# A_i == 0 and B_i != 0 --> M_i = B_i
-	# A_i != 0 and B_i != 0 --> M_i = merge(A_i, B_i)
-
-	zeroA = np.equal(A, 0)
-	zeroB = np.equal(B, 0)
-	AnonzeroBzero 	= np.logical_and( np.logical_not(zeroA), zeroB)
-	BnonzeroAzero 	= np.logical_and( np.logical_not(zeroB), zeroA)
-	ABnonzero		= np.logical_and( np.logical_not(zeroA), np.logical_not(zeroB))
-
-	shape = A.shape
-	zeros = np.zeros(shape)	
-	
-	M = ( np.where(ABnonzero, opt_value, zeros)
-		+ np.where(AnonzeroBzero, A, zeros)
-		+ np.where(BnonzeroAzero, B, zeros)
-		+ zeros)
-	sigmaM = ( np.where(ABnonzero, opt_sigma, zeros)
-		+ np.where(AnonzeroBzero, sigmaA, zeros)
-		+ np.where(BnonzeroAzero, sigmaB, zeros)
-		+ zeros)
-	
-	return (M, sigmaM)
-
-def _recursive_print_dict(_dict:dict, indent_level:int=0, indent_str:str='| '):
-	_s = ''
-	for k,v in _dict.items():
-		if isinstance(v, dict):
-			_s += f'{indent_level*indent_str}{k} (dict):\n'
-			if not v: # empty dict
-				_s += f'{(indent_level+1)*indent_str}empty dict\n'
-			else:
-				_s += _recursive_print_dict(v, indent_level=indent_level+1, indent_str=indent_str)
-		elif isinstance(v, list):
-			_s += f'{indent_level*indent_str}{k} (list)=\n'
-			_s += f'{(indent_level+1)*indent_str}'
-			_s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
-		elif isinstance(v, tuple):
-			_s += f'{indent_level*indent_str}{k} (tuple)=\n'
-			_s += f'{(indent_level+1)*indent_str}'
-			_s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
-		else:
-			_s += f'{indent_level*indent_str}{k}={v}\n'
-	return _s
-
-def py_to_hdf5(h5_root, name, value):
-	"""
-	Converts python objects to hdf5 objects.
-
-	Python	 HDF5
-	dict --> group
-	str ---> attribute
-	int ---> attribute
-	float -> attribute
-	bool --> attribute
-	np.ndarray -> dataset
-	list -------> dataset
-	tuple ------> dataset
-
-	Exceptions:
-	list of str --> dataset of utf-8 string (*)
-	dict with name results and int keys --> f'Tally {int}' keys (**)
-	"""
-	if isinstance(value, (str, int, float, bool)):		# attribute
-		h5_root.attrs.create(name=name, data=value)
-		return h5_root
-	elif isinstance(value, dict):						# group
-		h5_group = h5_root.create_group(name=name)
-		for k,v in value.items():
-			if name == 'results': # (**) convert key <number> (int) to 'Tally <number>' (str)
-				py_to_hdf5(h5_group, f'Tally {k}', v)
-			else:
-				py_to_hdf5(h5_group, k, v)
-		return h5_root
-	elif isinstance(value, (np.ndarray, list, tuple)):	# dataset
-		if name == 'log': # this should be a list of str (*)
-			h5_root.create_dataset(name=name, data=value, dtype=h5py.string_dtype('utf-8'))
-		else:
-			h5_root.create_dataset(name=name, data=value)
-		return h5_root
-	else:
-		raise TypeError(f"Unsupported type for variable {name=} {type(value)=}")
-
-def hdf5_to_py(h5group):
-	"""
-	Converts HDF5 group to python dictionary.
-
-	HDF5	 Python
-	group -> dict
-	attirbute -> python default (int, float or str)
-	dataset ---> np.array
-
-	Exceptions:
-	dataset with ObjectDType -> list of str (*)
-	group with name r'Tally <number>' --> dict with int keys (**)
-	"""
-	py_dict = {}
-	if h5group.attrs.items():							# attributes
-		for k,v in h5group.attrs.items():
-			py_dict[k] = v
-	for k,v in h5group.items():
-		if isinstance(v, h5py.Dataset):					# datasets
-			if isinstance(v.dtype, np.dtypes.ObjectDType):		# (*) this is a list of str
-				py_dict[k] = np.asarray(v, dtype=str).tolist()
-			else:
-				py_dict[k] = np.array(v)
-		elif isinstance(v, h5py.Group):					# groups
-			m = re.match(r'Tally (\d+)', k)
-			if m: # (**) convert key 'Tally <number>' (str) to <numer> (int)
-				tid = int(m.group(1))
-				py_dict[tid] = hdf5_to_py(v)
-			else:
-				py_dict[k] = hdf5_to_py(v)
-	return py_dict
 
 
 class MeshtallyFile:
@@ -229,7 +64,7 @@ class MeshtallyFile:
 		self.text_blocks = None # this will be removed once GetResults() is run
 
 		# permanent attributes
-		self.results = None
+		self.results = None # TODO -- rename to tallies !
 		self.metadata = {
 			'name'		: '',	# used to be stored in self.name
 			'header'	: [],	# used to be stored in self.header
@@ -256,7 +91,7 @@ class MeshtallyFile:
 	def __str__(self):
 		indent_str = '| '
 		s = '`MeshtallyFile` object with attributes:\n'
-		s += _recursive_print_dict(
+		s += af.recursive_print_dict(
 			{'metadata' : self.metadata},
 			indent_level=1, indent_str=indent_str)
 		s += f'{indent_str}results (dict): [tally_id, shape, tally_name]'
@@ -277,21 +112,24 @@ class MeshtallyFile:
 		Tally IDs provided in `skip_tallies` will be skipped when parsing with _get_results().
 		This is ment for debuging large meshtally files.
 		"""
-		mt = MeshtallyFile()
-		mt.metadata['name'] = '.'.join(filename.split('.')[:-1]) # remove suffix from filename
+		mf = MeshtallyFile()
+		mf.metadata['name'] = '.'.join(filename.split('.')[:-1]) # remove suffix from filename
 		file_handle = open(filename, 'r')
-		mt.file_text = file_handle.read()
+		mf.file_text = file_handle.read()
 		file_handle.close()
 
-		mt.is_read = True
-		_abs_path = os.path.join(os.getcwd(), filename)
-		mt.metadata['log'].append(f'{(datetime.datetime.now())} read file={_abs_path} brana_version={__version__}')
+		mf.is_read = True
+		_abs_path = os.path.abspath(filename) # TODO: replace all with os.path.abspath(filename)
+		af._append_to_mf_log(mf,
+			log_text=f'{(datetime.datetime.now())} read MCNP file={_abs_path} brana_version={__version__}')
+		# mt.metadata['log'].append(
+		# 	f'{(datetime.datetime.now())} read MCNP file={_abs_path} brana_version={__version__}')
 
-		mt._split_meshtallies()
+		mf._split_meshtallies()
 
-		mt._get_results(print_progress=print_progress, skip_tallies=skip_tallies) # (***)
+		mf._get_results(print_progress=print_progress, skip_tallies=skip_tallies) # (***)
 
-		return mt
+		return mf
 		
 
 	def _split_meshtallies(self):
@@ -300,8 +138,8 @@ class MeshtallyFile:
 		"""
 		tally_block_matches = re.finditer(r'\n\s*Mesh Tally Number\s+(\d+)', self.file_text)
 		block_splitpoints = [tbm.start() for tbm in tally_block_matches]
-		self.text_blocks = _split_list(self.file_text, block_splitpoints)
-		self.metadata['header'] = re.split(r'\s*\n\s*', self.text_blocks[0])
+		self.text_blocks = af._split_list(self.file_text, block_splitpoints)
+		self.metadata['header'] = re.split(r'\s*\n\s*', self.text_blocks[0]) # -- TODO if this is a np.array we get an error -- find out why
 		# self.is_split_meshtallies = True
 
 	def _get_results(self, print_progress:bool=False, skip_tallies:list=[]): # (***)
@@ -326,8 +164,11 @@ class MeshtallyFile:
 
 			mt.ReshapeResults()
 
-			results[mt.id] = { # see (**) # older: key is sotred as string to prevent issues in HDF5 -- try to fix later
+			# print(f'{mt.info_text = }')
+
+			results[mt.id] = {
 				'name' : mt.name,
+				'info' : re.findall(r'[^\n]+', mt.info_text), # re.split(r'\s*\n+\s*\n*\s*', mt.info_text, ),
 				'x bins' : mt.x_bins,
 				'y bins' : mt.y_bins,
 				'z bins' : mt.z_bins,
@@ -344,12 +185,65 @@ class MeshtallyFile:
 		
 		# return results
 
-	def ToHDF5(self, savename:str=None, print_progress=True): #  print_structure=False
+	@staticmethod
+	def FromOpenMC(filename:str, name:str|None=None,
+				   normalize_by_volume:bool = False):
+		"""
+		Load MeshtallyFile from openmc StatePoint.
+		Will load only tallies that include a mesh filter.
+		Warning, only tallies with scores = ['flux'] should be provided.
+
+
+		Parameters
+		----------
+		`name` will be used for default export savename. 
+
+		`normalize_by_volume` if set to True it will devide all results
+		by the voxel volume. Useful for OpenMC-MCNP comparisons.
+		"""
+
+		
+
+		mf = MeshtallyFile()
+		if not name:
+			# TODO = replace with handle which only changes the name if no savename is provided
+			mf.metadata['name'] = '.'.join(filename.split('.')[:-1]) + '.mtf'
+			# "mtf" is appended to avoid overrriding the initial statepoint.100.h5 file
+		else:
+			mf.metadata['name'] = name
+
+		omf = OpenMCMeshtallyFile.from_statepoint(filename)
+
+		omf.expand_dims()
+		omf.move_mesh_axis(place_mesh='last') # TODO -- missing update for axis bins and axis labels in results[tally_id]['info']
+		omf.squeeze_axis(dont_squeeze_mesh=True) # TODO -- missing update for axis bins and axis labels in results[tally_id]['info']
+
+		mf.metadata['header'] = omf.header
+
+		mf.results = {}
+		for tid, tally in omf.tallies.items():
+			mf.results[tid] = {
+				'name' : tally['name'],
+				'info' : {k : v for k,v in tally.items() if k not in ['results', 'name']},
+				'mean' : tally['results']['mean'],
+				'rel unc' : tally['results']['rel unc'],
+			}
+			for ax_label, ax_bins in tally['mesh grid'].items():
+				mf.results[tid][f'{ax_label} bins'] = ax_bins
+
+		_abs_path = os.path.abspath(filename)
+		af._append_to_mf_log(mf,
+			log_text=f'{(datetime.datetime.now())} read OpenMC file={_abs_path} brana_version={__version__}')
+
+		return mf
+
+
+	def ToHDF5(self, savename:str|None=None): #  print_structure=False
 		"""
 		Export `MeshtallyFile` object to HDF5 file.
 		"""
 		
-		if not self.results:
+		if not self.results: # TODO -- should we allow an export even if there are no results ?
 			raise ValueError(
 			"""Nothing to export to HDF5 since `MeshtallyFile.results` are not available.
 			Has the meshtally been read from MCNP output yet? Use either:
@@ -360,8 +254,11 @@ class MeshtallyFile:
 		if not savename:
 			savename = f'{self.metadata['name']}.h5'
 
-		_abs_path = os.path.join(os.getcwd(), savename)
-		self.metadata['log'].append(f'{(datetime.datetime.now())} export file={_abs_path} brana_version={__version__}')
+		_abs_path = os.path.abspath(savename)
+		af._append_to_mf_log(self,
+			log_text=f'{(datetime.datetime.now())} export file={_abs_path} brana_version={__version__}')
+		# self.metadata['log'].append(
+		#	f'{(datetime.datetime.now())} export file={_abs_path} brana_version={__version__}')
 
 		h5file = h5py.File(savename, 'w')
 
@@ -374,7 +271,7 @@ class MeshtallyFile:
 			# 'is_imported_from_hdf5'	: self.is_imported_from_hdf5,
 		}
 
-		py_to_hdf5(h5file, name='MeshtallyFile', value=export_dict)
+		af.py_to_hdf5(h5file, name='MeshtallyFile', value=export_dict)
 
 		h5file.close()
 
@@ -388,7 +285,7 @@ class MeshtallyFile:
 
 		h5file = h5py.File(filename, mode='r')
 
-		import_dict = hdf5_to_py(h5file)
+		import_dict = af.hdf5_to_py(h5file)
 
 		h5file.close()
 
@@ -399,9 +296,11 @@ class MeshtallyFile:
 
 		# meshtally_file.is_read = True
 		meshtally_file.is_imported_from_hdf5 = True
-		_abs_path = os.path.join(os.getcwd(), filename)
-		meshtally_file.metadata['log'].append(
-			f'{(datetime.datetime.now())} import file={_abs_path} brana_version={__version__}')
+		_abs_path = os.path.abspath(filename)
+		af._append_to_mf_log(meshtally_file,
+			log_text=f'{(datetime.datetime.now())} import file={_abs_path} brana_version={__version__}')
+		# meshtally_file.metadata['log'].append(
+		# 	f'{(datetime.datetime.now())} import file={_abs_path} brana_version={__version__}')
 
 		return meshtally_file
 
@@ -442,8 +341,10 @@ class MeshtallyFile:
 		meshtally_file.metadata['header'] = ['see header of parents']
 		# _abs_path_A = os.path.join(os.getcwd(), 
 		# _abs_path_B = os.path.join(os.getcwd(), fileB._get_merge_name())
-		meshtally_file.metadata['log'].append(
-			f'{(datetime.datetime.now())} merge file_A={fileA._get_merge_name()} file_B={fileA._get_merge_name()} brana_version={__version__}')
+		af._append_to_mf_log(meshtally_file,
+		    log_text=f'{(datetime.datetime.now())} merge file_A={fileA._get_merge_name()} file_B={fileA._get_merge_name()} brana_version={__version__}')
+		# meshtally_file.metadata['log'].append(
+		# 	f'{(datetime.datetime.now())} merge file_A={fileA._get_merge_name()} file_B={fileA._get_merge_name()} brana_version={__version__}')
 		meshtally_file.metadata['parents'] = {
 			'parent A' : fileA.metadata,
 			'parent B' : fileB.metadata
@@ -460,10 +361,10 @@ class MeshtallyFile:
 					try:
 						results[tally_id][k] = fileA.results[tally_id][k]
 					except KeyError:
-						print(f'Tally {tally_id} is not abailable') # TODO fix
+						print(f'Tally {tally_id} is not abailable') # TODO fix -- fix what?
 
 			# calculate optimally merged arrays
-			merged, merged_std_dev = opt_merge_arrays(
+			merged, merged_std_dev = af.opt_merge_arrays(
 				# mean values
 				A=fileA.results[tally_id]['mean'],
 				B=fileB.results[tally_id]['mean'],
@@ -510,9 +411,10 @@ class MeshtallyFile:
 	
 	def _get_merge_name(self):
 		for l in self.metadata['log']:
-			m = re.match(r'read file=(.*) brana_version=', l)
+			m = re.match(r'read (\w+) file=(.*) brana_version=', l)
+			# group 1 is 'OpenMC' or 'MCNP'
 			if m:
-				return os.path.join(os.getcwd(), m.group(1))
+				return os.path.join(os.getcwd(), m.group(2))
 		# else -- FromMCNP name not found. MeshtallyFile object was was made as merger.
 		return self.metadata['name']
 		# print('Warning! No birth name found in self.metadata["log"]. Searched for "read file=(.*) brana_version="')
@@ -586,11 +488,13 @@ class MeshTally:
 		self.name = _name[:_empty_spaces.start()]
 
 		if print_progress: print(f'\nmesh tally {self.id} : {self.name}')
+		
+		# TODO -- accept also cylindrical meshes -- there is the same pattern here
 
-		self.x_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'X direction:\s+(.*)\n', whole_tally_text).group(1))])
-		self.y_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'Y direction:\s+(.*)\n', whole_tally_text).group(1))])
-		self.z_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'Z direction:\s+(.*)\n', whole_tally_text).group(1))])
-		self.en_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'Energy bin boundaries:\s+(.*)\n', whole_tally_text).group(1))])
+		self.x_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'X direction:\s+(.*)\n', self.info_text).group(1))])
+		self.y_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'Y direction:\s+(.*)\n', self.info_text).group(1))])
+		self.z_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'Z direction:\s+(.*)\n', self.info_text).group(1))])
+		self.en_bins = np.array([float(s) for s in re.split(r'\s+', re.search(r'Energy bin boundaries:\s+(.*)\n', self.info_text).group(1))])
 
 		self.x_locs = np.average(np.array([self.x_bins[:-1], self.x_bins[1:]]), axis=0)
 		self.y_locs = np.average(np.array([self.y_bins[:-1], self.y_bins[1:]]), axis=0)
@@ -601,8 +505,8 @@ class MeshTally:
 		N = len(results_lines)
 		for n,line in enumerate(results_lines):
 			try:
-				if n % int(N/100) == 0:
-					if print_progress: print(f'  reading results ... {n/N*100:.0f} %', end='\r')
+				if n % int(N/100) == 0 and print_progress:
+					print(f'  reading results ... {n/N*100:.0f} %', end='\r')
 			except ZeroDivisionError: pass # this occurs for 1-voxel meshtallies
 			# SKIP BLANK LINE
 			if re.search(r'\S', line):
@@ -610,7 +514,7 @@ class MeshTally:
 				rows.append(  [ float(s) for s in re.split(r'\s+', line)[-2:] ]  )
 			else:
 				continue
-		if print_progress: print(f'  reading results ... 100 %', end='\r')
+		if print_progress: print('  reading results ... 100 %', end='\r')
 		if print_progress: print('\n')
 
 		self.results = np.array(rows)
