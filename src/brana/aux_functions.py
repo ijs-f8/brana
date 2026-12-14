@@ -29,7 +29,7 @@ def opt_merge_arrays(A:np.ndarray, B:np.ndarray,
 
 	Arrays `A`, `B`, `sigmaA` and `sigmaB` must have the
 	same shape.
-	
+
 	Returns tuple `(M, sigmaM)` where M is optimally merged
 	array and sigmaM are standard deviations.
 	"""
@@ -74,7 +74,7 @@ def opt_merge_arrays(A:np.ndarray, B:np.ndarray,
 
 	shape = A.shape
 	zeros = np.zeros(shape)	
-	
+
 	M = ( np.where(ABnonzero, opt_value, zeros)
 		+ np.where(AnonzeroBzero, A, zeros)
 		+ np.where(BnonzeroAzero, B, zeros)
@@ -83,7 +83,7 @@ def opt_merge_arrays(A:np.ndarray, B:np.ndarray,
 		+ np.where(AnonzeroBzero, sigmaA, zeros)
 		+ np.where(BnonzeroAzero, sigmaB, zeros)
 		+ zeros)
-	
+
 	return (M, sigmaM)
 
 def recursive_print_dict(_dict:dict, indent_level:int=0, indent_str:str='| '):
@@ -106,7 +106,7 @@ def recursive_print_dict(_dict:dict, indent_level:int=0, indent_str:str='| '):
 		else:
 			_s += f'{indent_level*indent_str}{k}={v}\n'
 	return _s
-	
+
 def py_to_hdf5(h5_root, name, value):
 	"""
 	Converts python objects to hdf5 objects.
@@ -160,7 +160,7 @@ def py_to_hdf5(h5_root, name, value):
 def _hdf5_attrs_to_py(attrs:dict):
 	"""
 	Converts HDF5 attributes to python dict.
-	
+
 	Returns
 	-------
 	Dictionary with formated and decoded values.
@@ -181,7 +181,7 @@ def _hdf5_dataset_to_py(dataset:h5py.Dataset):
 	Numerical array --------> np.ndarray
 	Single string (scalar) -> str
 	Array of strings -------> np.ndarray containing str
-	
+
 	Returns
 	-------
 	Dictionary with formated and decoded values.
@@ -194,7 +194,7 @@ def _hdf5_dataset_to_py(dataset:h5py.Dataset):
 def _hdf5_group_to_py(group:h5py.Group):
 	"""
 	Converts HDF5 group to python dictionary.
-	
+
 	Exceptions
 	----------
 	subgroup with name r'tally <number>' --> dict with int keys (**)
@@ -311,26 +311,26 @@ def _append_to_mf_log(mf : MeshtallyFile, log_text : str):
 	Log is a numpy array of str.
 	It should stay an array -- this is for data structure consistency when
 	doing I/O file operations with Meshtallyfile.
-	
+
 	Here we convert it to list and back to numpy array after appending an
 	element.
 	"""
 	log = mf.metadata['log']
-	
+
 	if isinstance(log, list):
 		pass
 	elif isinstance(log, np.ndarray):
 		log = log.tolist()
 	else:
 		print(f'Warning! Unknown data type used for MeshtallyFile.metadata["log"]: type={type(log)}.')
-	
+
 	log.append(log_text)
 
 	mf.metadata['log'] = log
 
 
 class OpenMCMeshtallyFile:
-	
+
 	def __init__(self):	
 		self.header = {}
 		self.tallies = {}
@@ -343,7 +343,7 @@ class OpenMCMeshtallyFile:
 		for k,v in sp.items():
 			if k == 'tallies': continue
 			self.header[k] = hdf5_to_py(v)
-			
+
 	def _filters_from_hdf5(self, filters:h5py.Group):
 		filter_ids = filters.attrs['ids']
 		for fid in filter_ids:
@@ -363,7 +363,7 @@ class OpenMCMeshtallyFile:
 		for tid in tally_ids:
 			_tally = tallies[f'tally {tid}']
 			_dict = hdf5_to_py(_tally)
-			
+
 			mean, rel_unc = _mean_and_rel_unc(_dict['results'], _dict['n_realizations'])
 
 			_dict['results'] = {'mean' : mean, 'rel unc' : rel_unc}
@@ -414,7 +414,7 @@ class OpenMCMeshtallyFile:
 			x0, y0, z0 = np.array(mesh['lower_left'])
 			x1, y1, z1 = np.array(mesh['upper_right'])
 			nx, ny, nz = np.array(mesh['dimension'])
-	
+
 			mesh_dict['axis labels'] = ('x', 'y', 'z')
 			mesh_dict['bin edges'] = (
 				tuple(np.linspace(x0, x1, nx+1).tolist()),
@@ -451,7 +451,7 @@ class OpenMCMeshtallyFile:
 		# filter_bins must be a dict, as it will most likely be a ragged array otherwise.
 		# We will map it to an HDF5 group not a dataset!
 		# changes tagged with #a#
-		
+
 		mesh_dim       = () # dimensions of mesh
 		mesh_ax_labels = () # 'x', 'y', ... 'phi', 'rho', ...
 		mesh_bins      = {} # bin edges for given axis -- must be a dict as above (see #a#)
@@ -462,11 +462,11 @@ class OpenMCMeshtallyFile:
 			_type = self.filters[f_id]['type']
 
 			if _type == 'mesh':									# mesh based filters will have bins based on mesh grid
-				
+
 				m_id = int(self.filters[f_id]['bins'])
 				mesh = self._mesh_grid(m_id)
 				_mesh_size = np.prod(mesh['dimension']) # total number of mesh voxels
-				
+
 				filter_types.append(_type)
 				filter_n_bins.append(_mesh_size)
 				#a# filter_bins.append(None) # we will fix this later
@@ -529,7 +529,7 @@ class OpenMCMeshtallyFile:
 			for k in list(_ax_bins.keys())[mesh_axis_idx+1:]:
 				axis_bins[k] = _ax_bins[k]
 			# print(f'{axis_bins = }')
-			
+
 			axis_is_mesh = [False for i in range(mesh_axis_idx)] + [
 				True for i in range(len(mesh_dim))] + [
 				False for i in range(len(_to_shape)-mesh_axis_idx-1)]
@@ -541,7 +541,7 @@ class OpenMCMeshtallyFile:
 			rel_unc = np.reshape(_rel_unc, shape=to_shape, order="F")
 
 		else:
-			
+
 			axis_labels  = _ax_labels
 			axis_bins    = _ax_bins
 			axis_is_mesh = [False for i in _ax_labels]
@@ -560,7 +560,7 @@ class OpenMCMeshtallyFile:
 			self.tallies[tally_id]['mesh grid'] = 'none'
 
 		self.tallies[tally_id]['expanded dimensions'] = True
-		
+
 	def expand_dims(self):
 		"""
 		Expand dims of tallies (like OpenMC does).
@@ -569,15 +569,15 @@ class OpenMCMeshtallyFile:
 		-------
 		Reshapes `tally['results']['mean']` and `tally['results']['rel unc']`
 		for `tally` in `self.tallies`.
-		
+
 		Assigns the following attributes to `tally`:
-				
+
 			`axis labels` is a tuple of length M, describing each axis with a
 			string value.
-		
+
 			`axis bins`  a tuple of of length M, where each element is a tuple
 			of bins in the filter, nuclides and scores.
-		
+
 			`axis is mesh` a tuple of bool. Is used when moving mesh axis.
 
 			`expanded dimensions` is a bool to indicate if reshaping has been
@@ -598,7 +598,7 @@ class OpenMCMeshtallyFile:
 
 		mean    = tally['results']['mean']
 		rel_unc = tally['results']['rel unc']
-		
+
 		if place_mesh == 'last':
 			dest_axis = [-1*(N_mesh-i) for i in range(len(mesh_axis_idxs))]
 		elif place_mesh == 'first':
@@ -611,9 +611,19 @@ class OpenMCMeshtallyFile:
 		rel_unc = np.moveaxis(rel_unc, mesh_axis_idxs, dest_axis)
 		axis_is_mesh = _move_elements(axis_is_mesh, mesh_axis_idxs, dest_axis)
 
+		# we also need to fix axis labels and axis bins
+		axis_labels = tally['axis labels']
+		axis_bins   = tally['axis bins']
+		axis_labels = _move_elements(axis_labels, mesh_axis_idxs, dest_axis)
+		axis_bins   = {al : axis_bins[al] for al in axis_labels}
+
+		# assign updated values
 		self.tallies[tally_id]['results']['mean']    = mean
 		self.tallies[tally_id]['results']['rel unc'] = rel_unc
 		self.tallies[tally_id]['axis is mesh'] = axis_is_mesh
+		self.tallies[tally_id]['axis labels'] = axis_labels
+		self.tallies[tally_id]['axis bins'] = axis_bins
+
 
 	def move_mesh_axis(self, place_mesh:str='last'):
 		"""
@@ -647,11 +657,28 @@ class OpenMCMeshtallyFile:
 
 		squeeze_idxs = tuple(int(i) for i in _squeeze_idxs)
 
+		# assign reshaped results to self
 		self.tallies[tally_id]['results']['mean'] = np.squeeze(
 			tally['results']['mean'], axis=squeeze_idxs)
 		self.tallies[tally_id]['results']['rel unc'] = np.squeeze(
 					tally['results']['rel unc'], axis=squeeze_idxs)
-			
+
+		# assign reshaped labels to self
+		_axis_labels = self.tallies[tally_id]['axis labels']
+		_axis_bins   = self.tallies[tally_id]['axis bins']
+		axis_labels = np.delete(_axis_labels, obj=squeeze_idxs)
+		axis_bins = {
+			al : _axis_bins[al] for al in axis_labels}
+		squeezed_bins = []
+		for i in squeeze_idxs:
+			_al = _axis_labels[i]
+			squeezed_bins.append(f'{_al}:[{', '.join(_axis_bins[_al])}]')
+		axis_bins['__squeezed__'] = ', '.join(squeezed_bins)
+
+		self.tallies[tally_id]['axis labels'] = axis_labels
+		self.tallies[tally_id]['axis bins']   = axis_bins
+
+
 		# print(f'{tally_id = }. Results shape {tally['results']['mean'].shape = }. Will squeeze {squeeze_idxs=}.')
 
 	def squeeze_axis(self, dont_squeeze_mesh:bool=True):
