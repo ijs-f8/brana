@@ -24,7 +24,9 @@ Warning:
 #	- Add non-cartesian geometries
 #	- Add function for plotting
 
-# TODO -- rename all 'results' keys to 'tallies': in python objects and HDF5 !!!
+# TODO -- rename SOME 'results' keys to 'tallies': in python objects and HDF5 !!!
+# L--> not all, just those which are keys of meshtallyFile objects
+#   -> OpenMCMeshtallyFile has tallies['results']['mean']
 
 import numpy as np
 import h5py
@@ -186,7 +188,7 @@ class MeshtallyFile:
 
 	@staticmethod
 	def FromOpenMC(filename:str, name:str|None=None,
-				   normalize_by_volume:bool = False):
+				   normalize_by_volume:bool = True):
 		"""
 		Load MeshtallyFile from openmc StatePoint.
 		Will load only tallies that include a mesh filter.
@@ -216,6 +218,8 @@ class MeshtallyFile:
 		omf.expand_dims()
 		omf.move_mesh_axis(place_mesh='last') # TODO -- missing update for axis bins and axis labels in results[tally_id]['info']
 		omf.squeeze_axis(dont_squeeze_mesh=True) # TODO -- missing update for axis bins and axis labels in results[tally_id]['info']
+		if normalize_by_volume:
+			omf.normalize_by_mesh_volume()
 
 		mf.metadata['header'] = omf.header
 
@@ -398,14 +402,27 @@ class MeshtallyFile:
 		if isinstance(meshtally, (os.PathLike, str)):
 			pass
 		else:
-			raise ValueError(f'Meshtally object type not supported. You provided {type(meshtally)=}.')
+			raise TypeError(f'Meshtally object type not supported. You provided {type(meshtally)=}.')
+
+		# Function argument is filename
 
 		if meshtally.endswith(('.h5', '.H5', '.hdf5', '.HDF5')):
-			mt = MeshtallyFile.FromHDF5(meshtally)
-			return mt
+			# HDF5 filename
+			h5file = h5py.File(meshtally)
+			if 'MeshtallyFile' in list(h5file.keys()):
+				# This is an exported MeshtallyFile
+				h5file.close()
+				mf = MeshtallyFile.FromHDF5(meshtally)
+				return mf
+			else:
+				# This is an OpenMC statepoint file
+				h5file.close()
+				mf = MeshtallyFile.FromOpenMC(meshtally)
+				return mf
 		else:
-			mt = MeshtallyFile.FromMCNP(meshtally)
-			return mt
+			# non-HDF5 filename
+			mf = MeshtallyFile.FromMCNP(meshtally)
+			return mf
 
 
 	def _get_merge_name(self):
@@ -480,7 +497,7 @@ class MeshTally:
 		self.skip = False # (***)
 		if self.id in skip_tallies: # (***)
 			self.skip = True # (***)
-			return None # (***)
+			return # (***)
 
 		_name = re.search(r'Mesh Tally Number\s+\d+\s*\n\s*([^\n]+)', self.info_text).group(1)
 		_empty_spaces = re.search(r'\s*$', _name)

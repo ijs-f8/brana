@@ -136,7 +136,8 @@ def py_to_hdf5(h5_root, name, value):
 		h5_group = h5_root.create_group(name=name)
 		for k,v in value.items():
 			if name == 'results': # (**) convert key <number> (int) to 'Tally <number>' (str)
-				py_to_hdf5(h5_group, f'tally {k}', v)
+				print(f'{k = }  {type(k) = }')
+				py_to_hdf5(h5_group, f'tally {str(k)}', v)
 			else:
 				py_to_hdf5(h5_group, k, v)
 		return h5_root
@@ -408,6 +409,7 @@ class OpenMCMeshtallyFile:
 		mesh_dict = {
 			# 'dimension' : mesh['dimension'],
 			'type'		: _type,
+			'system'	: 'none', # will be either 'cartesian', 'cylinrical' or 'spherical'
 		}
 
 		if _type == 'regular': # x,y,z regular grid
@@ -421,6 +423,7 @@ class OpenMCMeshtallyFile:
 				tuple(np.linspace(y0, y1, ny+1).tolist()),
 				tuple(np.linspace(z0, z1, nz+1).tolist()))
 			mesh_dict['dimension'] = tuple(np.array(mesh['dimension']))
+			mesh_dict['system'] = 'cartesian'
 		else:
 			raise NotImplementedError(f"mesh type {_type} not yet implemented. {mesh_id=}.")
 
@@ -441,7 +444,7 @@ class OpenMCMeshtallyFile:
 
 		if self.tallies[tally_id]['expanded dimensions']:
 			print(f'Warning! Tally {tally_id=}, already has expanded dimensions. Skiping tally ...')
-			return None
+			return
 		else:
 			pass
 
@@ -555,9 +558,11 @@ class OpenMCMeshtallyFile:
 		self.tallies[tally_id]['axis bins']    = axis_bins #a#
 		self.tallies[tally_id]['axis is mesh'] = tuple(axis_is_mesh)
 		if has_mesh:
-			self.tallies[tally_id]['mesh grid'] = mesh_bins #a# mesh_grid
+			self.tallies[tally_id]['mesh grid']   = mesh_bins #a# mesh_grid
+			self.tallies[tally_id]['mesh system'] = mesh['system']
 		else:
 			self.tallies[tally_id]['mesh grid'] = 'none'
+			self.tallies[tally_id]['mesh system'] = 'none'
 
 		self.tallies[tally_id]['expanded dimensions'] = True
 
@@ -621,8 +626,8 @@ class OpenMCMeshtallyFile:
 		self.tallies[tally_id]['results']['mean']    = mean
 		self.tallies[tally_id]['results']['rel unc'] = rel_unc
 		self.tallies[tally_id]['axis is mesh'] = axis_is_mesh
-		self.tallies[tally_id]['axis labels'] = axis_labels
-		self.tallies[tally_id]['axis bins'] = axis_bins
+		self.tallies[tally_id]['axis labels']  = axis_labels
+		self.tallies[tally_id]['axis bins']    = axis_bins
 
 
 	def move_mesh_axis(self, place_mesh:str='last'):
@@ -664,9 +669,11 @@ class OpenMCMeshtallyFile:
 					tally['results']['rel unc'], axis=squeeze_idxs)
 
 		# assign reshaped labels to self
-		_axis_labels = self.tallies[tally_id]['axis labels']
-		_axis_bins   = self.tallies[tally_id]['axis bins']
+		_axis_labels  = self.tallies[tally_id]['axis labels']
+		_axis_bins    = self.tallies[tally_id]['axis bins']
+		_axis_is_mesh = self.tallies[tally_id]['axis is mesh']
 		axis_labels = np.delete(_axis_labels, obj=squeeze_idxs)
+		axis_is_mesh = np.delete(_axis_is_mesh, obj=squeeze_idxs)
 		axis_bins = {
 			al : _axis_bins[al] for al in axis_labels}
 		squeezed_bins = []
@@ -675,8 +682,10 @@ class OpenMCMeshtallyFile:
 			squeezed_bins.append(f'{_al}:[{', '.join(_axis_bins[_al])}]')
 		axis_bins['__squeezed__'] = ', '.join(squeezed_bins)
 
-		self.tallies[tally_id]['axis labels'] = axis_labels
-		self.tallies[tally_id]['axis bins']   = axis_bins
+		self.tallies[tally_id]['axis labels']    = axis_labels
+		self.tallies[tally_id]['axis bins']      = axis_bins
+		self.tallies[tally_id]['axis is mesh']   = axis_is_mesh
+
 
 
 		# print(f'{tally_id = }. Results shape {tally['results']['mean'].shape = }. Will squeeze {squeeze_idxs=}.')
@@ -691,3 +700,63 @@ class OpenMCMeshtallyFile:
 		"""
 		for tid in self.tallies.keys():
 			self._tally_squeeze_axis(tally_id=tid, dont_squeeze_mesh=dont_squeeze_mesh)
+
+	def _tally_norm_by_mesh_vol(self, tally_id):
+
+		# print(f'{tally_id = }')
+
+		tally = self.tallies[tally_id]
+
+		mesh_grid = tally['mesh grid'] # this is a dictionary with axis labels as keys and bin edges as values
+		
+		if mesh_grid != 'none':
+			pass
+		else:
+			print(f'Warning: Tally {tally_id} has no mesh.')
+			return
+
+		mesh_system = tally['mesh system']
+
+		# HOW WE CALCULATE THE VOLUME DEPENDS ON THE COORDINATE SYSTEM
+		if mesh_system == 'cartesian':
+			dx = np.diff(mesh_grid['x'])
+			dy = np.diff(mesh_grid['y'])
+			dz = np.diff(mesh_grid['z'])
+			volume = dx[:, None, None] * dy[None, :, None] * dz[None, None, :]
+		else:
+			raise NotImplementedError(f'Volume normalization for mesh in coordiante system "{mesh_system}" not yet supported.')
+
+		# print(f'{volume.shape = }')
+
+		mesh_dim = (len(dx), len(dy), len(dz))
+		vol_to_shape = []
+		n = 0
+		for b in tally['axis is mesh']:
+			if b: # axis is mesh
+				vol_to_shape.append(mesh_dim[n])
+				n += 1
+			else:
+				vol_to_shape.append(1)
+
+		volume = np.reshape(volume, shape=vol_to_shape)
+
+		# print(f'{volume.shape = }')
+		# print(f'{tally['results']['mean'].shape = }')
+
+		mean = tally['results']['mean']
+
+		# just divide the mean -- the rel unc will not change
+		np.divide(
+			mean, volume,
+			out=self.tallies[tally_id]['results']['mean'],
+			where=mean != 0
+		)
+
+	def normalize_by_mesh_volume(self):
+		"""
+		Normalize all tallies to the voxel volume.
+
+		Do this after expanding dimensions.
+		"""
+		for tid in self.tallies.keys():
+			self._tally_norm_by_mesh_vol(tally_id=tid)
