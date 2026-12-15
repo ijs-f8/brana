@@ -68,8 +68,8 @@ class MeshtallyFile:
 		self.results = None # TODO -- rename to tallies !
 		self.metadata = {
 			'name'		: '',	# used to be stored in self.name
-			'header'	: [],	# used to be stored in self.header
-			'log' : [], # --> HDF5 dataset
+			'header'	: np.asarray([], dtype=object),	# canonical empty string array
+			'log' : np.asarray([], dtype=object), # canonical string array
 			# <date_time> <file_operation> <file_path>
 			#   <date_time> = datetime.datetime.now()
 			# eg.: ['2026-12-03 13:02:14.23531 read filename=/home/iter/111/a/ITER.t brana_version=8',
@@ -130,6 +130,8 @@ class MeshtallyFile:
 
 		mf._get_results(print_progress=print_progress, skip_tallies=skip_tallies) # (***)
 
+		mf.metadata = af.normalize_types(mf.metadata)
+		mf.results = af.normalize_types(mf.results)
 		return mf
 
 
@@ -238,6 +240,8 @@ class MeshtallyFile:
 		af._append_to_mf_log(mf,
 			log_text=f'{(datetime.datetime.now())} read OpenMC file={_abs_path} brana_version={__version__}')
 
+		mf.metadata = af.normalize_types(mf.metadata)
+		mf.results = af.normalize_types(mf.results)
 		return mf
 
 
@@ -263,8 +267,6 @@ class MeshtallyFile:
 		# self.metadata['log'].append(
 		#	f'{(datetime.datetime.now())} export file={_abs_path} brana_version={__version__}')
 
-		h5file = h5py.File(savename, 'w')
-
 		export_dict = {
 			'metadata'				: self.metadata,
 			'results'				: self.results,
@@ -274,9 +276,8 @@ class MeshtallyFile:
 			# 'is_imported_from_hdf5'	: self.is_imported_from_hdf5,
 		}
 
-		af.py_to_hdf5(h5file, name='MeshtallyFile', value=export_dict)
-
-		h5file.close()
+		with h5py.File(savename, 'w') as h5file:
+			af.py_to_hdf5(h5file, name='MeshtallyFile', value=export_dict)
 
 		self.is_converted_to_hdf5 = True
 
@@ -286,16 +287,13 @@ class MeshtallyFile:
 		Initialize `MeshtallyFile` object from HDF5 file.
 		"""
 
-		h5file = h5py.File(filename, mode='r')
-
-		import_dict = af.hdf5_to_py(h5file)
-
-		h5file.close()
+		with h5py.File(filename, mode='r') as h5file:
+			import_dict = af.hdf5_to_py(h5file)
 
 		meshtally_file = MeshtallyFile()
 
-		meshtally_file.metadata = import_dict['MeshtallyFile']['metadata']
-		meshtally_file.results = import_dict['MeshtallyFile']['results']
+		meshtally_file.metadata = af.normalize_types(import_dict['MeshtallyFile']['metadata'])
+		meshtally_file.results = af.normalize_types(import_dict['MeshtallyFile']['results'])
 
 		# meshtally_file.is_read = True
 		meshtally_file.is_imported_from_hdf5 = True
@@ -390,7 +388,8 @@ class MeshtallyFile:
 			) # (****)
 			# results[tally_id]['rel unc'] = # CALCIULATE AND KEEP MCNP NOTATION FOR 0 PARTICLE RESULTS
 
-		meshtally_file.results = results
+		meshtally_file.results = af.normalize_types(results)
+		meshtally_file.metadata = af.normalize_types(meshtally_file.metadata)
 
 		return meshtally_file
 

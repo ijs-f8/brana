@@ -75,3 +75,23 @@ mf_b = mtf.FromMCNP('meshtal_b')
 merged = mtf.Merge([mf_a_import, mf_b, 'meshtal_c'])
 
 ```
+
+## MeshtallyFile HDF5 type mapping and round-trip tests
+
+`FromMCNP()`, `FromOpenMC()`, and `FromHDF5()` produce the same canonical
+Python data types. Regular arrays remain NumPy arrays; string arrays,
+including `metadata['log']`, are object-dtype arrays containing `str`.
+Ragged and heterogeneous sequences are represented recursively.
+See [CANONICAL_TYPES.md](CANONICAL_TYPES.md) for the full mapping.
+
+The repository includes two regression checks:
+
+```bash
+python -m unittest discover -s tests -p test_canonical_types.py
+python tests/test_brana_roundtrip.py --openmc /path/to/statepoint.100.h5 --mcnp /path/to/meshtal_for_testing.t
+```
+
+The second test reads each input, exports and imports it twice, and compares
+stored values, shapes, Python types, and NumPy dtypes. Log entries are checked
+separately because each export/import adds a new entry. Input test files are
+not included in the repository archive.

@@ -107,186 +107,201 @@ def recursive_print_dict(_dict:dict, indent_level:int=0, indent_str:str='| '):
 			_s += f'{indent_level*indent_str}{k}={v}\n'
 	return _s
 
+# Reserved attributes for Python values that are not native HDF5 datasets.
+_BRANA_KIND = "__brana_kind__"
+_BRANA_LENGTH = "__brana_length__"
+_STRING_DTYPE = h5py.string_dtype(encoding="utf-8")
+
+
+def _text_scalar(value):
+	return isinstance(value, (str, bytes, np.str_, np.bytes_))
+
+
+def _all_text_leaves(value):
+	"""Reject NumPy's implicit conversion of mixed values to strings."""
+	if isinstance(value, (list, tuple)):
+		return all(_all_text_leaves(item) for item in value)
+	if isinstance(value, np.ndarray):
+		if value.dtype.kind in ("U", "S", "T"):
+			return True
+		if value.dtype.kind == "O":
+			return all(_all_text_leaves(item) for item in value.flat)
+		return False
+	return _text_scalar(value)
+
+
+def normalize_types(value):
+	"""Return the canonical Brana representation (see CANONICAL_TYPES.md).
+
+	Call this at the boundary of each input parser, *after* reshaping and
+	other source-specific operations. HDF5 reading uses the same function.
+	No field-name exceptions (including log) are needed.
+	"""
+	if isinstance(value, Mapping):
+		return {key: normalize_types(item) for key, item in value.items()}
+
+	if isinstance(value, (bytes, np.bytes_)):
+		return value.decode('utf-8')
+
+	if isinstance(value, np.ndarray):
+		if value.ndim == 0:
+			return normalize_types(value[()])
+		if value.dtype.kind == 'S':
+			return np.char.decode(value, 'utf-8').astype(object)
+		if value.dtype.kind in ('U', 'T'):
+			return value.astype(object)
+		if value.dtype.kind == 'O':
+			# h5py returns variable-length UTF-8 arrays with dtype object.
+			if value.size == 0 or all(_text_scalar(x) for x in value.flat):
+				decoded = [normalize_types(x) for x in value.flat]
+				return np.asarray(decoded, dtype=object).reshape(value.shape)
+			# Heterogeneous object arrays are not regular HDF5 datasets.
+			return normalize_types(value.tolist())
+		# Preserve numeric/Boolean/complex/structured array dtype and shape.
+		return value
+
+	if isinstance(value, np.generic):
+		if isinstance(value, np.void) and value.dtype.fields:
+			return value  # A compound scalar has no built-in scalar equivalent.
+		return normalize_types(value.item())
+
+	if isinstance(value, (list, tuple)):
+		try:
+			arr = np.asarray(value)
+		except (ValueError, TypeError):
+			return [normalize_types(x) for x in value]
+		if arr.dtype.kind == 'O':
+			if arr.size and all(_text_scalar(x) for x in arr.flat):
+				return normalize_types(arr)
+			return [normalize_types(x) for x in value]
+		if arr.dtype.kind in ('U', 'S', 'T'):
+			if not _all_text_leaves(value):
+				# E.g. [1, 'one'] must NOT silently stringify the integer.
+				return [normalize_types(x) for x in value]
+			return normalize_types(arr)
+		if arr.dtype.kind in 'biufc' or arr.dtype.fields is not None:
+			return arr
+		return [normalize_types(x) for x in value]
+
+	# Ordinary Python scalars, including None, stay built-in values.
+	return value
+
+
+def _write_string_dataset(h5_root, name, arr):
+	"""Store a non-scalar canonical string array as UTF-8, not dtype U."""
+	if arr.dtype.kind == 'S':
+		arr = np.char.decode(arr, 'utf-8')
+	if arr.dtype.kind == 'O' and arr.size and not all(
+		isinstance(x, str) for x in arr.flat
+	):
+		raise TypeError(f"Unsupported non-string object array: {name!r}")
+	return h5_root.create_dataset(name, data=arr.astype(object), dtype=_STRING_DTYPE)
+
+
 def py_to_hdf5(h5_root, name, value):
+	"""Recursively write canonical Python data into HDF5.
+
+	Dict -> group; scalar/0-d array -> attribute; regular ndarray -> dataset.
+	Ragged/mixed lists -> recursively encoded, explicitly tagged groups.
+	None -> tagged group. Only tally-ID keys use a name-specific convention.
 	"""
-	Converts python objects to hdf5 objects.
+	if isinstance(value, Mapping):
+		group = h5_root.create_group(name)
+		for key, item in value.items():
+			if name == 'results' and isinstance(key, (int, np.integer)):
+				key = f'tally {int(key)}'
+			if not isinstance(key, str):
+				raise TypeError(f"Non-string dictionary key {key!r} in {name!r}")
+			py_to_hdf5(group, key, item)
+		return group
 
-	Python	 HDF5
-	dict --> group
-	str ---> attribute
-	int ---> attribute
-	float -> attribute
-	bool --> attribute
-	np.ndarray -> dataset
-	list -------> dataset
-	tuple ------> dataset
+	value = normalize_types(value)
 
-	Exceptions
-	----------
-	list of str --> dataset of utf-8 string (*)
-	dict with name results and int keys --> f'tally {int}' keys (**)
-	"""
-	if isinstance(value, (int, float, bool, complex, bytes)):	# attribute
-		h5_root.attrs.create(name=name, data=value)
-		return h5_root
-	elif isinstance(value, np.ndarray) and value.ndim ==0:			# attribute
-		h5_root.attrs.create(name=name, data=value[()])
-		return h5_root
-	elif isinstance(value, Mapping):								# group
-		h5_group = h5_root.create_group(name=name)
-		for k,v in value.items():
-			if name == 'results': # (**) convert key <number> (int) to 'Tally <number>' (str)
-				print(f'{k = }  {type(k) = }')
-				py_to_hdf5(h5_group, f'tally {str(k)}', v)
-			else:
-				py_to_hdf5(h5_group, k, v)
-		return h5_root
-	elif np.isscalar(value):										# dataset
-		if isinstance(value, str):
-			h5_root.attrs.create(name=name, data=str(value))
-		else:
-			h5_root.attrs.create(name=name, data=value)
-		return h5_root
-	elif isinstance(value, Iterable):								# dataset
-		arr = np.asarray(value)
+	if value is None:
+		group = h5_root.create_group(name)
+		group.attrs[_BRANA_KIND] = 'none'
+		return group
 
-		if arr.dtype.kind in ('U', 'S'):
-			if arr.dtype.kind == 'S':
-				arr = np.char.decode(arr, 'utf-8')
+	if isinstance(value, (str, bool, int, float, complex, np.generic)):
+		h5_root.attrs[name] = value
+		return h5_root.attrs[name]
 
-			h5_root.create_dataset(
-				name=name,
-				data=arr.astype(object),
-				dtype=h5py.string_dtype('utf-8')
+	if isinstance(value, np.ndarray):
+		if value.ndim == 0:
+			return py_to_hdf5(h5_root, name, value[()])
+		if value.dtype.kind in ('U', 'S', 'T') or (
+			value.dtype.kind == 'O' and (
+				value.size == 0 or all(isinstance(x, str) for x in value.flat)
 			)
-
-		elif arr.dtype.kind == 'O' and arr.size > 0 and all(
-			isinstance(x, (str, bytes, np.str_, np.bytes_))
-			for x in arr.flat
 		):
-			arr = np.array([
-				x.decode('utf-8') if isinstance(x, bytes) else x
-				for x in arr.flat
-			], dtype=object).reshape(arr.shape)
+			return _write_string_dataset(h5_root, name, value)
+		if value.dtype.kind == 'O':
+			raise TypeError(f"Unsupported object array for {name!r}")
+		return h5_root.create_dataset(name, data=value)
 
-			h5_root.create_dataset(
-				name=name,
-				data=arr,
-				dtype=h5py.string_dtype('utf-8')
-			)
+	if isinstance(value, list):
+		group = h5_root.create_group(name)
+		group.attrs[_BRANA_KIND] = 'list'
+		group.attrs[_BRANA_LENGTH] = len(value)
+		for i, item in enumerate(value):
+			py_to_hdf5(group, str(i), item)
+		return group
 
-		else:
-			h5_root.create_dataset(name=name, data=arr)
+	raise TypeError(f"Unsupported type for {name!r}: {type(value).__name__}")
 
-		return h5_root
-	else:
-		raise TypeError(f"Unsupported type for variable {name=} {type(value)=}")
 
-def _hdf5_attrs_to_py(attrs:dict):
-	"""
-	Converts HDF5 attributes to python dict.
+def _hdf5_attrs_to_py(attrs):
+	"""Convert group attributes to canonical Python values."""
+	return {key: normalize_types(value) for key, value in attrs.items()}
 
-	Returns
-	-------
-	Dictionary with formated and decoded values.
-	"""
-	py_dict = {}
-	for k,v in attrs.items():
-		if isinstance(v, bytes):
-			v = v.decode('utf-8')
-		elif isinstance(v, np.ndarray) and v.dtype.kind == 'S':
-			v = np.char.decode(v, 'utf-8')
-		py_dict[k] = v
-	return py_dict
 
-def _hdf5_dataset_to_py(dataset:h5py.Dataset):
-	"""
-	Converts HDF5 dataset:
-	Numerical scalar -------> NumPy scalar
-	Numerical array --------> np.ndarray
-	Single string (scalar) -> str
-	Array of strings -------> np.ndarray containing str
-
-	Returns
-	-------
-	Dictionary with formated and decoded values.
-	"""
+def _hdf5_dataset_to_py(dataset: h5py.Dataset):
+	"""Decode text and use the canonical scalar/array representation."""
 	if h5py.check_string_dtype(dataset.dtype) is not None:
-		return dataset.asstr()[()]
-	else:
-		return dataset[()]
+		return normalize_types(dataset.asstr()[()])
+	return normalize_types(dataset[()])
 
-def _hdf5_group_to_py(group:h5py.Group):
-	"""
-	Converts HDF5 group to python dictionary.
 
-	Exceptions
-	----------
-	subgroup with name r'tally <number>' --> dict with int keys (**)
-	"""
-	py_dict = {}
-	if group.attrs.items():								# attributes
-		py_dict = _hdf5_attrs_to_py(group.attrs)
-	for k,v in group.items():
-		if isinstance(v, h5py.Dataset):					# datasets
-			py_dict[k] = _hdf5_dataset_to_py(v)
-		elif isinstance(v, h5py.Group):					# groups
-			m = re.match(r'tally (\d+)', k)
-			if m: # (**) convert key 'tally <number>' (str) to <numer> (int)
-				tid = int(m.group(1))
-				py_dict[tid] = _hdf5_group_to_py(v)
+def _hdf5_group_to_py(group: h5py.Group):
+	"""Load a dictionary group, a marked ragged list, or a marked None."""
+	kind = normalize_types(group.attrs.get(_BRANA_KIND))
+	if kind == 'none':
+		return None
+	if kind == 'list':
+		size = int(group.attrs[_BRANA_LENGTH])
+		items = []
+		for index in range(size):
+			key = str(index)
+			if key in group.attrs:
+				items.append(normalize_types(group.attrs[key]))
+			elif key in group:
+				items.append(hdf5_to_py(group[key]))
 			else:
-				py_dict[k] = _hdf5_group_to_py(v)
-	return py_dict
+				raise ValueError(f"Missing item {key!r} in {group.name!r}")
+		return items
+	if kind is not None:
+		raise ValueError(f"Unknown Brana group kind {kind!r} in {group.name!r}")
 
-def hdf5_to_py(h5entry:h5py.Group|h5py.Dataset):
-	"""
-	Converts HDF5 entry to python dictionary.
+	result = _hdf5_attrs_to_py(group.attrs)
+	for key, entry in group.items():
+		# This name conversion belongs to the tally collection only.
+		if group.name.rsplit('/', 1)[-1] == 'results' and isinstance(entry, h5py.Group):
+			match = re.fullmatch(r'tally ([0-9]+)', key)
+			if match:
+				key = int(match.group(1))
+		if key in result:
+			raise ValueError(f"Duplicate Python key {key!r} in {group.name!r}")
+		result[key] = hdf5_to_py(entry)
+	return result
 
-	HDF5	 Python
-	group -> dict
-	attirbute -> python default (int, float or str)
-	dataset ---> np.array
 
-	Exceptions
-	----------
-	dataset with ObjectDType -> list of str (*)
-	group with name r'tally <number>' --> dict with int keys (**)
-	"""
-	# TODO - make more resilient. Make it except also datasets and attrs.
+def hdf5_to_py(h5entry: h5py.Group | h5py.Dataset):
+	"""Recursively read an HDF5 dataset or group as canonical Python data."""
 	if isinstance(h5entry, h5py.Dataset):
-		""" # print(f'dset: {h5entry.__repr__=}')
-		if h5py.check_string_dtype(h5entry.dtype) is not None:
-			# print('  ... is string')
-			return h5entry.asstr()[...].tolist()
-		else:
-			# print('  ... is NOT string')
-			return np.array(h5entry) """
 		return _hdf5_dataset_to_py(h5entry)
-	elif isinstance(h5entry, h5py.Group):
+	if isinstance(h5entry, h5py.Group):
 		return _hdf5_group_to_py(h5entry)
-		#_# py_dict = {}
-		#_# if h5entry.attrs.items():							# attributes
-		#_# 	for k,v in h5entry.attrs.items():
-		#_# 		# py_dict[k] = v
-		#_# 		print(f'attr: {k}={v}\t{v.dtype=}')
-		#_# 		if h5py.check_string_dtype(v.dtype) is not None:
-		#_# 			py_dict[k] = v.asstr()
-		#_# 			print('  ... is string')
-		#_# 		else:
-		#_# 			py_dict[k] = v
-		#_# 			print('  ... is NOT string')
-		#_# for k,v in h5entry.items():
-		#_# 	if isinstance(v, h5py.Dataset):					# datasets
-		#_# 		py_dict[k] = hdf5_to_py(v)
-		#_# 	elif isinstance(v, h5py.Group):					# groups
-		#_# 		m = re.match(r'tally (\d+)', k)
-		#_# 		if m: # (**) convert key 'tally <number>' (str) to <numer> (int)
-		#_# 			tid = int(m.group(1))
-		#_# 			py_dict[tid] = hdf5_to_py(v)
-		#_# 		else:
-		#_# 			py_dict[k] = hdf5_to_py(v)
-		#_# return py_dict
+	raise TypeError(f"Expected HDF5 group or dataset, got {type(h5entry).__name__}")
 
 def _mean_and_rel_unc(results:np.ndarray, n_realizations:int):
 	sum_ = results[..., 0]
@@ -331,27 +346,18 @@ def _move_elements(a, source, destination, axis=0):
 
 	return np.take(a, order, axis=axis)
 
-def _append_to_mf_log(mf : MeshtallyFile, log_text : str):
+def _append_to_mf_log(mf: MeshtallyFile, log_text: str):
+	"""Append one message while keeping log a normal canonical string array.
+
+	This is an application operation, not a special HDF5 serialization rule.
+	An object-dtype array avoids fixed-width Unicode truncation.
 	"""
-	Log is a numpy array of str.
-	It should stay an array -- this is for data structure consistency when
-	doing I/O file operations with Meshtallyfile.
-
-	Here we convert it to list and back to numpy array after appending an
-	element.
-	"""
-	log = mf.metadata['log']
-
-	if isinstance(log, list):
-		pass
-	elif isinstance(log, np.ndarray):
-		log = log.tolist()
-	else:
-		print(f'Warning! Unknown data type used for MeshtallyFile.metadata["log"]: type={type(log)}.')
-
-	log.append(log_text)
-
-	mf.metadata['log'] = log
+	log = normalize_types(mf.metadata['log'])
+	if not isinstance(log, np.ndarray) or log.ndim != 1 or (
+		log.size and not all(isinstance(x, str) for x in log)
+	):
+		raise TypeError("metadata['log'] must be a one-dimensional string array")
+	mf.metadata['log'] = np.append(log.astype(object), str(log_text))
 
 
 class OpenMCMeshtallyFile:
