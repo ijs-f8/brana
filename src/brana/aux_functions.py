@@ -141,19 +141,43 @@ def py_to_hdf5(h5_root, name, value):
 			else:
 				py_to_hdf5(h5_group, k, v)
 		return h5_root
-	elif np.isscalar(value):
+	elif np.isscalar(value):										# dataset
 		if isinstance(value, str):
 			h5_root.attrs.create(name=name, data=str(value))
 		else:
 			h5_root.attrs.create(name=name, data=value)
 		return h5_root
 	elif isinstance(value, Iterable):								# dataset
-		# print(f'{name = }')
-		# print(f'{value = }')
-		if name == 'log': # this should be a list of str (*)
-			h5_root.create_dataset(name=name, data=value, dtype=h5py.string_dtype('utf-8'))
+		arr = np.asarray(value)
+
+		if arr.dtype.kind in ('U', 'S'):
+			if arr.dtype.kind == 'S':
+				arr = np.char.decode(arr, 'utf-8')
+
+			h5_root.create_dataset(
+				name=name,
+				data=arr.astype(object),
+				dtype=h5py.string_dtype('utf-8')
+			)
+
+		elif arr.dtype.kind == 'O' and arr.size > 0 and all(
+			isinstance(x, (str, bytes, np.str_, np.bytes_))
+			for x in arr.flat
+		):
+			arr = np.array([
+				x.decode('utf-8') if isinstance(x, bytes) else x
+				for x in arr.flat
+			], dtype=object).reshape(arr.shape)
+
+			h5_root.create_dataset(
+				name=name,
+				data=arr,
+				dtype=h5py.string_dtype('utf-8')
+			)
+
 		else:
-			h5_root.create_dataset(name=name, data=value)
+			h5_root.create_dataset(name=name, data=arr)
+
 		return h5_root
 	else:
 		raise TypeError(f"Unsupported type for variable {name=} {type(value)=}")
