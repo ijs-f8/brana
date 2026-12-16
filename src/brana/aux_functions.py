@@ -89,22 +89,22 @@ def opt_merge_arrays(A:np.ndarray, B:np.ndarray,
 def recursive_print_dict(_dict:dict, indent_level:int=0, indent_str:str='| '):
 	_s = ''
 	for k,v in _dict.items():
-		if isinstance(v, dict):
-			_s += f'{indent_level*indent_str}{k} (dict):\n'
+		if isinstance(v, Mapping):
+			_s += f'{indent_level*indent_str}{k} (mapping):\n'
 			if not v: # empty dict
 				_s += f'{(indent_level+1)*indent_str}empty dict\n'
 			else:
 				_s += recursive_print_dict(v, indent_level=indent_level+1, indent_str=indent_str)
-		elif isinstance(v, list):
-			_s += f'{indent_level*indent_str}{k} (list)=\n'
-			_s += f'{(indent_level+1)*indent_str}'
-			_s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
-		elif isinstance(v, tuple):
-			_s += f'{indent_level*indent_str}{k} (tuple)=\n'
-			_s += f'{(indent_level+1)*indent_str}'
-			_s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
+		elif isinstance(v, Iterable):
+			_s += f'{indent_level*indent_str}{k} (itterable)={v}\n'
+			## _s += f'{(indent_level+1)*indent_str}'
+			## _s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
+		#_ elif isinstance(v, tuple):
+		#_ 	_s += f'{indent_level*indent_str}{k} (tuple)=\n'
+		#_ 	_s += f'{(indent_level+1)*indent_str}'
+		#_ 	_s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
 		else:
-			_s += f'{indent_level*indent_str}{k}={v}\n'
+			_s += f'{indent_level*indent_str}{k} (attr)={v}\n'
 	return _s
 
 # Reserved attributes for Python values that are not native HDF5 datasets.
