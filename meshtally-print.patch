@@ -1,0 +1,309 @@
+diff --git a/src/brana/aux_functions.py b/src/brana/aux_functions.py
+index fd0d3db..ee760ea 100644
+--- a/src/brana/aux_functions.py
++++ b/src/brana/aux_functions.py
+@@ -7,7 +7,8 @@ if TYPE_CHECKING:
+ import numpy as np
+ import h5py
+ import re
+-from collections.abc import Mapping, Iterable
++from collections.abc import Mapping
++from reprlib import Repr
+ 
+ def _split_list(list, splitpoints):
+ 	"""
+@@ -86,26 +87,84 @@ def opt_merge_arrays(A:np.ndarray, B:np.ndarray,
+ 
+ 	return (M, sigmaM)
+ 
+-def recursive_print_dict(_dict:dict, indent_level:int=0, indent_str:str='| '):
+-	_s = ''
+-	for k,v in _dict.items():
+-		if isinstance(v, Mapping):
+-			_s += f'{indent_level*indent_str}{k} (mapping):\n'
+-			if not v: # empty dict
+-				_s += f'{(indent_level+1)*indent_str}empty dict\n'
++def _display_key(key):
++	"""Use Python literals for NumPy keys, e.g. [34] instead of [np.int64(34)]."""
++	return repr(key.item() if isinstance(key, np.generic) else key)
++
++
++def recursive_print_dict(
++	_dict: dict, indent_level: int = 0, indent_str: str = '| ', *, max_depth: int | None = None
++) -> str:
++	"""Return a tree with one Python access path per entry and a final newline.
++
++	Top-level keys are display labels. Depth counts containers below each
++	label, independent of the initial indentation. Array previews are bounded.
++	"""
++	lines = []
++	limit = 6
++	preview = Repr(maxstring=88).repr
++
++	def append_remaining(size, indent):
++		if size > limit:
++			noun = 'item' if size - limit == 1 else 'items'
++			lines.append(f'{indent}{indent_str}... {size - limit} more {noun}')
++
++	def append_array(array, path, indent):
++		# Never materialize the mesh. Only small vectors and scalars need values.
++		summary = f'{indent}{path} (ndarray, shape={array.shape}, dtype={array.dtype})'
++		if array.ndim == 0:
++			item = array.item()
++			if np.isscalar(item) or item is None:
++				summary += f' = {preview(item)}'
++		elif array.ndim == 1 and 0 < array.size <= limit and array.dtype.kind in 'biufc':
++			summary += f' = {array.tolist()!r}'
++		lines.append(summary)
++
++		# Canonical headers, logs and axis labels use object arrays. Check only
++		# the visible slice, without formatting arbitrary objects as text.
++		if array.ndim != 1 or not array.size or array.dtype.kind not in 'OUST':
++			return
++		head = array[:limit]
++		if not all(isinstance(s, (str, bytes)) for s in head):
++			return
++		items = [preview(s) for s in head.tolist()]
++		inline = '[' + ', '.join(items) + ']'
++		if array.size <= limit and len(inline) <= 48:
++			lines[-1] += ' = ' + inline
++			return
++
++		# Long text entries get their own indexed lines, with an omission count.
++		for index, text in enumerate(items):
++			lines.append(f'{indent}{indent_str}{path}[{index}] = {text}')
++		append_remaining(array.size, indent)
++
++	def append_value(value, path, depth):
++		indent = (indent_level + depth) * indent_str
++		prefix = indent + path
++
++		# Keys preserve their types. Ragged lists and tuples keep their indices.
++		if isinstance(value, (Mapping, list, tuple)):
++			lines.append(f'{prefix} ({type(value).__name__}, len={len(value)})')
++			if max_depth is not None and depth >= max_depth:
++				return
++			if isinstance(value, Mapping):
++				for key, item in value.items():
++					append_value(item, f'{path}[{_display_key(key)}]', depth + 1)
+ 			else:
+-				_s += recursive_print_dict(v, indent_level=indent_level+1, indent_str=indent_str)
+-		elif isinstance(v, Iterable):
+-			_s += f'{indent_level*indent_str}{k} (itterable)={v}\n'
+-			## _s += f'{(indent_level+1)*indent_str}'
+-			## _s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
+-		#_ elif isinstance(v, tuple):
+-		#_ 	_s += f'{indent_level*indent_str}{k} (tuple)=\n'
+-		#_ 	_s += f'{(indent_level+1)*indent_str}'
+-		#_ 	_s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
++				for index, item in enumerate(value[:limit]):
++					append_value(item, f'{path}[{index}]', depth + 1)
++				append_remaining(len(value), indent)
++		elif isinstance(value, np.ndarray):
++			append_array(value, path, indent)
+ 		else:
+-			_s += f'{indent_level*indent_str}{k} (attr)={v}\n'
+-	return _s
++			# Quote scalar text so newlines and tabs cannot break the tree.
++			value = value.item() if isinstance(value, np.generic) else value
++			lines.append(f'{prefix} = {preview(value)}')
++
++	# Keep the existing indentation and trailing-newline convention for callers.
++	for label, value in _dict.items():
++		append_value(value, str(label), 0)
++	return ''.join(f'{line}\n' for line in lines)
+ 
+ # Reserved attributes for Python values that are not native HDF5 datasets.
+ _BRANA_KIND = "__brana_kind__"
+diff --git a/src/brana/meshtal.py b/src/brana/meshtal.py
+index 1b0ed71..f44171a 100644
+--- a/src/brana/meshtal.py
++++ b/src/brana/meshtal.py
+@@ -33,6 +33,7 @@ import h5py
+ import re
+ import os
+ import datetime
++from itertools import islice
+ import brana.aux_functions as af
+ from brana.aux_functions import OpenMCMeshtallyFile
+ from . import __version__
+@@ -90,15 +91,59 @@ class MeshtallyFile:
+ 		self.is_imported_from_hdf5 = False
+ 
+ 	def __str__(self):
+-		indent_str = '| '
+-		s = '`MeshtallyFile` object with attributes:\n'
+-		s += af.recursive_print_dict(
+-			{'metadata' : self.metadata},
+-			indent_level=1, indent_str=indent_str)
+-		s += f'{indent_str}results (dict): [tally_id, shape, tally_name]'
+-		s += f'\n{2*indent_str}'
+-		s += f'\n{2*indent_str}'.join([f'{k}\t{v['mean'].shape}\t{v['name']}' for k,v in self.results.items()])
+-		return s
++		"""Keep print(mf) short even when many tallies share the same fields."""
++		return self.Describe(brief=True)
++
++	def Describe(self, tally_id: int | None = None, *, brief: bool = False) -> str:
++		"""Return an overview, or the tree for a single tally.
++
++		print(mf)              shows a preview of the first six tallies.
++		print(mf.Describe())   lists every tally and expands nested metadata.
++		print(mf.Describe(34)) shows the fields of tally 34, including array shapes.
++		Paths use mf as an example variable name. Unknown tally IDs raise KeyError.
++		"""
++		# Expand only the selected tally, including nested OpenMC info.
++		if tally_id is not None:
++			if self.results is None:
++				raise KeyError(tally_id)
++			return af.recursive_print_dict(
++				{f'mf.results[{af._display_key(tally_id)}]': self.results[tally_id]}
++			).rstrip('\n')
++
++		# A fresh instance has no results yet. A parsed file may have zero tallies.
++		metadata = af.recursive_print_dict(
++			{'mf.metadata': self.metadata}, indent_level=1,
++			max_depth=1 if brief else None,
++		)
++		lines = ['MeshtallyFile (shown as mf)', metadata.rstrip('\n')]
++		if self.results is None:
++			lines.append('| mf.results = None')
++			return '\n'.join(lines)
++
++		# Keep names and shapes together without walking every tally's contents.
++		count = len(self.results)
++		lines.append(f'| mf.results ({type(self.results).__name__}, len={count})')
++		if self.results:
++			limit = 6 if brief else count
++			rows = islice(self.results.items(), limit)
++			lines.append(f"| | {'Tally':<18} {'mean.shape':<20} name")
++			for key, tally in rows:
++				path = f'mf.results[{af._display_key(key)}]'
++				shape = getattr(tally.get('mean'), 'shape', '?')
++				lines.append(f"| | {path:<18} {str(shape):<20} {tally.get('name', '')!r}")
++			if count > limit:
++				noun = 'tally' if count - limit == 1 else 'tallies'
++				lines.append(f'| | ... {count - limit} more {noun}')
++
++			# Show one real set of keys, without assuming all tallies are alike.
++			first = next(iter(self.results))
++			fields = ', '.join(map(str, self.results[first]))
++			example = af._display_key(first)
++			lines.append(f'| Fields in mf.results[{example}]: {fields}')
++			lines.append(f'Tally details: print(mf.Describe({example}))')
++		if brief:
++			lines.append('Full index and metadata: print(mf.Describe())')
++		return '\n'.join(lines)
+ 
+ 	@staticmethod
+ 	def FromMCNP(filename:str, print_progress:bool=False, skip_tallies:list=[]): # (***)
+diff --git a/tests/test_meshtally_print.py b/tests/test_meshtally_print.py
+new file mode 100644
+index 0000000..0c73472
+--- /dev/null
++++ b/tests/test_meshtally_print.py
+@@ -0,0 +1,105 @@
++"""Regression tests for the MeshtallyFile overview and tally tree."""
++
++import unittest
++from collections import UserDict
++
++import numpy as np
++
++from brana import MeshtallyFile
++from brana.aux_functions import recursive_print_dict
++
++
++class MeshtallyPrintTests(unittest.TestCase):
++	def setUp(self):
++		self.mf = MeshtallyFile()
++
++	def test_unloaded_and_empty_are_distinct(self):
++		self.assertIn('mf.results = None', str(self.mf))
++		with self.assertRaises(KeyError):
++			self.mf.Describe(34)
++		self.mf.results = {}
++		self.assertIn('mf.results (dict, len=0)', str(self.mf))
++		self.assertNotIn('mean.shape', str(self.mf))
++
++	def test_overview_and_full_index(self):
++		self.mf.results = {
++			k: {'name': f'tally {k}', 'mean': np.empty((1, 2, 3))}
++			for k in range(8)
++		}
++		brief = str(self.mf)
++		self.assertIn('mf.results[5]', brief)
++		self.assertIn('(1, 2, 3)', brief)
++		self.assertIn('2 more tallies', brief)
++		self.assertNotIn('mf.results[6]', brief)
++		self.assertIn('mf.results[7]', self.mf.Describe())
++		self.assertNotIn('more tallies', self.mf.Describe())
++		self.assertFalse(brief.endswith('\n'))
++
++	def test_single_tally_with_text_labels(self):
++		labels = np.array(['energy', 'x', 'y', 'z'], dtype=object)
++		info = {'axis labels': labels, 'axis bins': {'energy': np.arange(4)}}
++		self.mf.results = {4: {}, np.int64(34): {'info': info}}
++		detail = self.mf.Describe(np.int64(34))
++		self.assertNotIn('mf.results[4]', detail)
++		self.assertIn("mf.results[34]['info']['axis bins']['energy']", detail)
++		self.assertIn("['energy', 'x', 'y', 'z']", detail)
++		self.assertIn('dtype=object', detail)
++		self.assertIs(info['axis labels'], labels)
++		with self.assertRaises(KeyError):
++			self.mf.Describe(99)
++
++	def test_metadata_depth_and_escaping(self):
++		self.mf.metadata['parents'] = {'A': {'comment': 'first\nsecond'}}
++		self.mf.metadata['header'] = np.array(['MCNP', 'Δ'], dtype=object)
++		self.assertNotIn("['parents']['A']", str(self.mf))
++		self.assertIn("['MCNP', 'Δ']", str(self.mf))
++		self.assertIn(r"['parents']['A']['comment'] = 'first\nsecond'", self.mf.Describe())
++
++	def test_array_summaries_do_not_print_mesh_values(self):
++		# A broadcast view is large enough to catch an accidental dump.
++		mesh = np.broadcast_to(np.float32(123.25), (30, 40, 50))
++		self.mf.results = {4: {'mean': mesh, 'rel unc': mesh}}
++		with np.printoptions(threshold=np.inf):
++			text = self.mf.Describe(4)
++		self.assertEqual(text.count('shape=(30, 40, 50), dtype=float32'), 2)
++		self.assertNotIn('123.25', text)
++		self.assertEqual(len(text.splitlines()), 3)
++
++	def test_object_array_preview_is_bounded(self):
++		log = np.array(['x' * 1000] * 6 + ['last'], dtype=object)
++		text = recursive_print_dict({'log': log})
++		self.assertIn('log[5]', text)
++		self.assertNotIn('last', text)
++		self.assertTrue(text.endswith('1 more item\n'))
++		self.assertLess(len(text), 800)
++
++	def test_nontext_objects_are_not_formatted(self):
++		class Unprintable:
++			def __repr__(self):
++				raise AssertionError('An unknown object was formatted')
++		values = np.array([Unprintable()], dtype=object)
++		text = recursive_print_dict({'x': values, 'empty': np.array([])})
++		self.assertIn('x (ndarray, shape=(1,), dtype=object)', text)
++		self.assertIn('shape=(0,)', text)
++
++	def test_ragged_sequences_and_mapping_keys(self):
++		data = UserDict({np.int32(3): (np.array(2), [np.int32(4), None]), "a'b": []})
++		text = recursive_print_dict({'data': data}, 1, '  ')
++		self.assertTrue(text.startswith('  data (UserDict, len=2)\n'))
++		self.assertIn('data[3][0] (ndarray, shape=(), dtype=', text)
++		self.assertIn('data[3][1][0] = 4\n', text)
++		self.assertIn('data[3][1][1] = None\n', text)
++		self.assertTrue(text.endswith("""data["a'b"] (list, len=0)\n"""))
++		self.assertIn('2 more items', recursive_print_dict({'data': list(range(8))}))
++
++	def test_partial_tally_and_numpy_key(self):
++		self.mf.results = {np.int64(34): {'info': {}}}
++		text = str(self.mf)
++		self.assertIn('mf.results[34]', text)
++		self.assertIn('mf.Describe(34)', text)
++		self.assertNotIn('np.int64', text)
++		self.assertIn('?', text)
++
++
++if __name__ == '__main__':
++	unittest.main()

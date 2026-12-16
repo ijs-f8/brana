@@ -7,7 +7,8 @@ if TYPE_CHECKING:
 import numpy as np
 import h5py
 import re
-from collections.abc import Mapping, Iterable
+from collections.abc import Mapping
+from reprlib import Repr
 
 def _split_list(list, splitpoints):
 	"""
@@ -86,26 +87,84 @@ def opt_merge_arrays(A:np.ndarray, B:np.ndarray,
 
 	return (M, sigmaM)
 
-def recursive_print_dict(_dict:dict, indent_level:int=0, indent_str:str='| '):
-	_s = ''
-	for k,v in _dict.items():
-		if isinstance(v, Mapping):
-			_s += f'{indent_level*indent_str}{k} (mapping):\n'
-			if not v: # empty dict
-				_s += f'{(indent_level+1)*indent_str}empty dict\n'
+def _display_key(key):
+	"""Use Python literals for NumPy keys, e.g. [34] instead of [np.int64(34)]."""
+	return repr(key.item() if isinstance(key, np.generic) else key)
+
+
+def recursive_print_dict(
+	_dict: dict, indent_level: int = 0, indent_str: str = '| ', *, max_depth: int | None = None
+) -> str:
+	"""Return a tree with one Python access path per entry and a final newline.
+
+	Top-level keys are display labels. Depth counts containers below each
+	label, independent of the initial indentation. Array previews are bounded.
+	"""
+	lines = []
+	limit = 6
+	preview = Repr(maxstring=88).repr
+
+	def append_remaining(size, indent):
+		if size > limit:
+			noun = 'item' if size - limit == 1 else 'items'
+			lines.append(f'{indent}{indent_str}... {size - limit} more {noun}')
+
+	def append_array(array, path, indent):
+		# Never materialize the mesh. Only small vectors and scalars need values.
+		summary = f'{indent}{path} (ndarray, shape={array.shape}, dtype={array.dtype})'
+		if array.ndim == 0:
+			item = array.item()
+			if np.isscalar(item) or item is None:
+				summary += f' = {preview(item)}'
+		elif array.ndim == 1 and 0 < array.size <= limit and array.dtype.kind in 'biufc':
+			summary += f' = {array.tolist()!r}'
+		lines.append(summary)
+
+		# Canonical headers, logs and axis labels use object arrays. Check only
+		# the visible slice, without formatting arbitrary objects as text.
+		if array.ndim != 1 or not array.size or array.dtype.kind not in 'OUST':
+			return
+		head = array[:limit]
+		if not all(isinstance(s, (str, bytes)) for s in head):
+			return
+		items = [preview(s) for s in head.tolist()]
+		inline = '[' + ', '.join(items) + ']'
+		if array.size <= limit and len(inline) <= 48:
+			lines[-1] += ' = ' + inline
+			return
+
+		# Long text entries get their own indexed lines, with an omission count.
+		for index, text in enumerate(items):
+			lines.append(f'{indent}{indent_str}{path}[{index}] = {text}')
+		append_remaining(array.size, indent)
+
+	def append_value(value, path, depth):
+		indent = (indent_level + depth) * indent_str
+		prefix = indent + path
+
+		# Keys preserve their types. Ragged lists and tuples keep their indices.
+		if isinstance(value, (Mapping, list, tuple)):
+			lines.append(f'{prefix} ({type(value).__name__}, len={len(value)})')
+			if max_depth is not None and depth >= max_depth:
+				return
+			if isinstance(value, Mapping):
+				for key, item in value.items():
+					append_value(item, f'{path}[{_display_key(key)}]', depth + 1)
 			else:
-				_s += recursive_print_dict(v, indent_level=indent_level+1, indent_str=indent_str)
-		elif isinstance(v, Iterable):
-			_s += f'{indent_level*indent_str}{k} (itterable)={v}\n'
-			## _s += f'{(indent_level+1)*indent_str}'
-			## _s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
-		#_ elif isinstance(v, tuple):
-		#_ 	_s += f'{indent_level*indent_str}{k} (tuple)=\n'
-		#_ 	_s += f'{(indent_level+1)*indent_str}'
-		#_ 	_s += f'\n{(indent_level+1)*indent_str}'.join(v) + '\n'
+				for index, item in enumerate(value[:limit]):
+					append_value(item, f'{path}[{index}]', depth + 1)
+				append_remaining(len(value), indent)
+		elif isinstance(value, np.ndarray):
+			append_array(value, path, indent)
 		else:
-			_s += f'{indent_level*indent_str}{k} (attr)={v}\n'
-	return _s
+			# Quote scalar text so newlines and tabs cannot break the tree.
+			value = value.item() if isinstance(value, np.generic) else value
+			lines.append(f'{prefix} = {preview(value)}')
+
+	# Keep the existing indentation and trailing-newline convention for callers.
+	for label, value in _dict.items():
+		append_value(value, str(label), 0)
+	return ''.join(f'{line}\n' for line in lines)
 
 # Reserved attributes for Python values that are not native HDF5 datasets.
 _BRANA_KIND = "__brana_kind__"

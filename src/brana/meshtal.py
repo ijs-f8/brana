@@ -33,6 +33,7 @@ import h5py
 import re
 import os
 import datetime
+from itertools import islice
 import brana.aux_functions as af
 from brana.aux_functions import OpenMCMeshtallyFile
 from . import __version__
@@ -90,15 +91,59 @@ class MeshtallyFile:
 		self.is_imported_from_hdf5 = False
 
 	def __str__(self):
-		indent_str = '| '
-		s = '`MeshtallyFile` object with attributes:\n'
-		s += af.recursive_print_dict(
-			{'metadata' : self.metadata},
-			indent_level=1, indent_str=indent_str)
-		s += f'{indent_str}results (dict): [tally_id, shape, tally_name]'
-		s += f'\n{2*indent_str}'
-		s += f'\n{2*indent_str}'.join([f'{k}\t{v['mean'].shape}\t{v['name']}' for k,v in self.results.items()])
-		return s
+		"""Keep print(mf) short even when many tallies share the same fields."""
+		return self.Describe(brief=True)
+
+	def Describe(self, tally_id: int | None = None, *, brief: bool = False) -> str:
+		"""Return an overview, or the tree for a single tally.
+
+		print(mf)              shows a preview of the first six tallies.
+		print(mf.Describe())   lists every tally and expands nested metadata.
+		print(mf.Describe(34)) shows the fields of tally 34, including array shapes.
+		Paths use mf as an example variable name. Unknown tally IDs raise KeyError.
+		"""
+		# Expand only the selected tally, including nested OpenMC info.
+		if tally_id is not None:
+			if self.results is None:
+				raise KeyError(tally_id)
+			return af.recursive_print_dict(
+				{f'mf.results[{af._display_key(tally_id)}]': self.results[tally_id]}
+			).rstrip('\n')
+
+		# A fresh instance has no results yet. A parsed file may have zero tallies.
+		metadata = af.recursive_print_dict(
+			{'mf.metadata': self.metadata}, indent_level=1,
+			max_depth=1 if brief else None,
+		)
+		lines = ['MeshtallyFile (shown as mf)', metadata.rstrip('\n')]
+		if self.results is None:
+			lines.append('| mf.results = None')
+			return '\n'.join(lines)
+
+		# Keep names and shapes together without walking every tally's contents.
+		count = len(self.results)
+		lines.append(f'| mf.results ({type(self.results).__name__}, len={count})')
+		if self.results:
+			limit = 6 if brief else count
+			rows = islice(self.results.items(), limit)
+			lines.append(f"| | {'Tally':<18} {'mean.shape':<20} name")
+			for key, tally in rows:
+				path = f'mf.results[{af._display_key(key)}]'
+				shape = getattr(tally.get('mean'), 'shape', '?')
+				lines.append(f"| | {path:<18} {str(shape):<20} {tally.get('name', '')!r}")
+			if count > limit:
+				noun = 'tally' if count - limit == 1 else 'tallies'
+				lines.append(f'| | ... {count - limit} more {noun}')
+
+			# Show one real set of keys, without assuming all tallies are alike.
+			first = next(iter(self.results))
+			fields = ', '.join(map(str, self.results[first]))
+			example = af._display_key(first)
+			lines.append(f'| Fields in mf.results[{example}]: {fields}')
+			lines.append(f'Tally details: print(mf.Describe({example}))')
+		if brief:
+			lines.append('Full index and metadata: print(mf.Describe())')
+		return '\n'.join(lines)
 
 	@staticmethod
 	def FromMCNP(filename:str, print_progress:bool=False, skip_tallies:list=[]): # (***)
@@ -343,7 +388,7 @@ class MeshtallyFile:
 		# _abs_path_A = os.path.join(os.getcwd(), 
 		# _abs_path_B = os.path.join(os.getcwd(), fileB._get_merge_name())
 		af._append_to_mf_log(meshtally_file,
-		    log_text=f'{(datetime.datetime.now())} merge file_A={fileA._get_merge_name()} file_B={fileA._get_merge_name()} brana_version={__version__}')
+			log_text=f'{(datetime.datetime.now())} merge file_A={fileA._get_merge_name()} file_B={fileA._get_merge_name()} brana_version={__version__}')
 		# meshtally_file.metadata['log'].append(
 		# 	f'{(datetime.datetime.now())} merge file_A={fileA._get_merge_name()} file_B={fileA._get_merge_name()} brana_version={__version__}')
 		meshtally_file.metadata['parents'] = {
