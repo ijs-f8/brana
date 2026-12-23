@@ -276,7 +276,7 @@ class Card:
 
 		for _d,_c in zip(self.definition, self.comments):
 
-			# print(f'{d=}    {c=}')
+			# print(f'{_d=}    {_c=}')
 
 			if _d and _c: # definition with inline comment
 				_out.append( _d + '$' + _c )
@@ -288,7 +288,7 @@ class Card:
 				# else:          # this used to be inline comment - now it is a full line comment
 				# 	_out.append('c' + _c)
 			else:
-				raise ValueError('Empty entry in definitions and comments')
+				raise ValueError(f'Empty entry in definitions and comments. Card.type={self.type} Card.id={self.id} Card.subtype={self.subtype}')
 				# _out.append('c')
 		return '\n'.join(list(self.header) + list(_out)) #  + '\n' + '\n'.join(_out)
 
@@ -635,6 +635,8 @@ class Deck:
 				raise UnicodeDecodeError('Try changing enocding.')
 			
 			cells, surfaces, other, *_ = re.split(r'\n\s*\n', everything)
+
+			if other[-1] == '\n': other = other[:-1] # remove potential newline at the end
 
 			self.title = cells.split('\n')[0]
 			
